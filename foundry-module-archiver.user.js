@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Foundry Module Archiver
 // @namespace    local.foundry.archiver
-// @version      0.8
+// @version      0.13
 // @author       DerJJ/Umek
-// @description  Zip up the module files your Foundry client has loaded (plus files they reference), grouped by module
+// @description  Zip up the module files your Foundry client has loaded (plus files they reference), grouped by module, and export compendium packs as JSON
 // @match        *://*/game
 // @run-at       document-start
 // @grant        none
@@ -154,7 +154,7 @@
           attempted.add(key);
           const id = key.split('/')[0];
           try {
-            const r = await fetch(url, { credentials: 'same-origin' });
+            const r = await fetch(url, { credentials: 'same-origin', cache: 'no-cache' });
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             const buf = await r.arrayBuffer();
             zip.file(`modules/${key}`, buf);
@@ -211,8 +211,8 @@
     console.log('[Archiver] unresolved references:', summarize(refMisses));
 
     zip.file('_report.json', JSON.stringify({
-      world: game.world?.id, system: game.system?.id,
-      foundry: game.version, created: new Date().toISOString(),
+      world: game.world?.id, system: game.system?.id, systemVersion: game.system?.version,
+      foundry: game.version, created: new Date().toISOString(), activeModulesOnly: true,
       modules: mods, failures, referencedButMissing: refMisses,
     }, null, 2));
 
@@ -223,7 +223,7 @@
     // Don't auto-click: the user-activation window has long expired and browsers block it.
     // Instead the button becomes a "Save zip" button, so the user's own click starts the download.
     const url = URL.createObjectURL(blob);
-    const name = `foundry-modules-${game.world?.id ?? 'world'}.zip`;
+    const name = `foundry-modules-${game.world?.id ?? 'world'}-${new Date().toISOString().slice(0, 10)}.zip`;
     const mb = (blob.size / 1048576).toFixed(1);
     btn.disabled = false;
     btn.textContent = `Save zip (${mb} MB, ${fetchedOk}/${total} files, ${failures.length} failed, ${refMisses.length} unresolved refs)`;
@@ -235,20 +235,110 @@
     };
   }
 
-  // --- 5. Button once the game is ready ---
-  const timer = setInterval(() => {
-    if (!globalThis.game?.ready || !document.body) return;
-    clearInterval(timer);
+  // --- 5. Compendium packs: export through the game API (not fetchable as files) ---
+  // Writes modules/<id>/packs/<name>.json into a SEPARATE zip. Extract it into the same folder as the
+  // main archive and the paths merge. Only returns what this user is permitted to see.
+  async function exportPacks(btn) {
+    const zip = new JSZip();
+    const report = { world: game.world?.id, foundry: game.version, created: new Date().toISOString(), packs: [] };
+    const packs = [...game.packs].filter(p => {
+      const md = p.metadata ?? {};
+      if (md.packageType !== 'module') return false;
+      const mod = game.modules.get(md.packageName);
+      return mod?.active && !SKIP_MODULES.has(md.packageName);
+    });
+    let i = 0;
+    for (const pack of packs) {
+      const md = pack.metadata;
+      btn.textContent = `Packs ${++i}/${packs.length}: ${pack.collection}`;
+      const entry = { pack: pack.collection, label: md.label, type: md.type };
+      try {
+        const docs = await pack.getDocuments();
+        const data = {
+          metadata: JSON.parse(JSON.stringify(md)),
+          folders: [...(pack.folders ?? [])].map(f => f.toObject()),
+          documents: docs.map(d => d.toObject()),
+        };
+        zip.file(`modules/${md.packageName}/packs/${md.name}.json`, JSON.stringify(data, null, 2));
+        entry.documents = docs.length;
+        entry.indexSize = pack.index?.size;   // compare with documents: a gap means some entries weren't readable
+      } catch (e) {
+        entry.error = String(e);
+        console.error('[Archiver] pack failed', pack.collection, e);
+      }
+      report.packs.push(entry);
+    }
+    zip.file('_packs-report.json', JSON.stringify(report, null, 2));
+    console.log('[Archiver] packs:', report.packs);
+
+    btn.textContent = 'Compressing packs…';
+    const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    const url = URL.createObjectURL(blob);
+    const name = `foundry-packs-${game.world?.id ?? 'world'}-${new Date().toISOString().slice(0, 10)}.zip`;
+    const ok = report.packs.filter(p => !p.error).length;
+    btn.disabled = false;
+    btn.textContent = `Save packs zip (${(blob.size / 1048576).toFixed(1)} MB, ${ok}/${packs.length} packs)`;
+    btn.onclick = () => {
+      const a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.append(a); a.click(); a.remove();
+      btn.textContent = 'Saved – click again to re-save';
+    };
+  }
+
+  // --- 6. Buttons above Foundry's player list, once the game is ready ---
+  // The dock is shared: Foundry Module Archiver and Foundry Party Exporter both look for the same element, so
+  // their buttons line up in one column whichever loads first. Keep this function identical in both scripts.
+  function buttonDock() {
+    const ID = 'derjj-foundry-dock', GAP = 8, MIN_WIDTH = 180;
+    let dock = document.getElementById(ID);
+    if (dock) return dock;
+    dock = document.createElement('div');
+    dock.id = ID;
+    Object.assign(dock.style, {
+      position: 'fixed', zIndex: 99999, display: 'flex', flexDirection: 'column', gap: '4px',
+    });
+    document.body.append(dock);
+    let watched = null;
+    const place = () => {
+      // Looked up every time: Foundry may replace the element when it renders the list again.
+      const players = document.getElementById('players');
+      if (players !== watched) {
+        observer.disconnect();
+        if (players) observer.observe(players);
+        watched = players;
+      }
+      const r = players?.getBoundingClientRect();
+      const visible = r && r.width > 0 && r.height > 0;   // otherwise: bottom left corner
+      dock.style.left = `${visible ? r.left : GAP}px`;
+      dock.style.bottom = `${visible ? window.innerHeight - r.top + GAP : GAP}px`;
+      dock.style.width = `${Math.max(visible ? r.width : 0, MIN_WIDTH)}px`;
+    };
+    const observer = new ResizeObserver(place);   // the list grows, shrinks or is expanded
+    window.addEventListener('resize', place);
+    setInterval(place, 500);                      // it moved without changing size, or was replaced
+    place();
+    return dock;
+  }
+
+  function addButton(label, order, handler) {
     const b = document.createElement('button');
-    b.textContent = 'Archive modules';
+    b.textContent = label;
     Object.assign(b.style, {
-      position: 'fixed', left: '8px', bottom: '8px', zIndex: 99999,
-      padding: '6px 10px', cursor: 'pointer',
+      order, width: '100%', height: 'auto', margin: 0, padding: '6px 10px',
+      whiteSpace: 'normal', overflowWrap: 'anywhere', cursor: 'pointer',
     });
     b.onclick = async () => {
       b.disabled = true;
-      try { await run(b); } catch (e) { console.error(e); b.textContent = 'Failed (see console)'; b.disabled = false; }
+      try { await handler(b); } catch (e) { console.error(e); b.textContent = 'Failed (see console)'; b.disabled = false; }
     };
-    document.body.append(b);
+    buttonDock().append(b);
+  }
+
+  const timer = setInterval(() => {
+    if (!globalThis.game?.ready || !document.body) return;
+    clearInterval(timer);
+    addButton('Export packs', 2, exportPacks);
+    addButton('Archive modules', 3, run);
   }, 1000);
 })();
